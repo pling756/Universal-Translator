@@ -190,6 +190,7 @@ async function myMemoryTranslate(text, sl, tl){
 }
 async function aiTranslate(text, sl, tl){
   if(!settings.aiBase || !settings.aiKey || !settings.aiModel) throw new Error('未配置 AI 接口');
+  if(!/^https:\/\//i.test(settings.aiBase) && !/^http:\/\/(localhost|127\.0\.0\.1)/i.test(settings.aiBase)) throw new Error('AI 接口地址必须使用 https');
   const sys = 'You are a professional translator. Translate the user text into ' + LANG_NAME[tl]
     + '. Output ONLY the translation, no explanations.';
   const r = await fetchWithTimeout(settings.aiBase.replace(/\/+$/,'') + '/chat/completions', {
@@ -833,7 +834,7 @@ function buildDocText(md){
     : p.dst + '\n\n').join('');
 }
 function downloadBlob(content, name, type){
-  const blob = new Blob(['﻿' + content], { type: type + ';charset=utf-8' });
+  const blob = new Blob([content], { type: type + ';charset=utf-8' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob); a.download = name;
   a.click(); URL.revokeObjectURL(a.href);
@@ -922,10 +923,15 @@ function openSettings(){
   $('settingMask').classList.add('show');
 }
 function saveSettingsForm(){
+  const aiBase = $('setAiBase').value.trim();
+  if(aiBase && !/^https:\/\//i.test(aiBase) && !/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?\//i.test(aiBase)){
+    toast('AI 接口地址必须以 https:// 开头（本机调试可用 http://localhost:端口）');
+    return;
+  }
   settings.target = $('setDefaultLang').value;
   settings.engine = $('setEngine').value;
   settings.theme = $('setTheme').value;
-  settings.aiBase = $('setAiBase').value.trim();
+  settings.aiBase = aiBase;
   settings.aiKey = $('setAiKey').value.trim();
   settings.aiModel = $('setAiModel').value.trim();
   saveSettings();
@@ -1000,6 +1006,29 @@ async function fetchWordData(word){
   if(!r.ok) throw new Error('not found');
   const d = await r.json();
   return d[0];
+}
+/* 词性中文名 + 释义本地化（dictionaryapi.dev 只返回英文释义） */
+const POS_ZH = { verb:'动词', noun:'名词', adjective:'形容词', adverb:'副词', pronoun:'代词',
+  preposition:'介词', conjunction:'连词', interjection:'感叹词', determiner:'限定词',
+  numeral:'数词', article:'冠词', auxiliary:'助动词' };
+async function localizeDefs(items, tl){
+  const wantZh = !!(tl && String(tl).indexOf('zh') === 0);
+  const out = [];
+  for(let i = 0; i < items.length; i += 3){
+    const batch = items.slice(i, i + 3);
+    const done = await Promise.all(batch.map(async it => {
+      const label = (wantZh && POS_ZH[it.pos]) || it.pos;
+      if(!wantZh) return label + '：' + it.def;
+      try{
+        const r = await translate(it.def, 'en', tl);
+        return label + '：' + r.text.trim();
+      }catch(e){
+        return label + '：' + it.def;
+      }
+    }));
+    out.push.apply(out, done);
+  }
+  return out;
 }
 function sourceLinksHtml(word){
   return DICT_SOURCES.map(([name, desc, fn]) =>
@@ -1094,11 +1123,23 @@ async function renderWordPop(word){
       ICONS.doc.replace('width="20" height="20"','width="14" height="14"') + '来源（点击进入）</div>' +
       '<div class="pop-sources">' + sourceLinksHtml(d.word) + '</div></div>';
   $('popSpeak').addEventListener('click', () => speak(d.word, 'en'));
-  $('popAddDict').addEventListener('click', () => {
+  $('popAddDict').addEventListener('click', async (ev) => {
+    const btn = ev.currentTarget;
+    if(btn.disabled) return;
     if(myDict.some(x => x.word.toLowerCase() === d.word.toLowerCase())){ toast('该单词已在我的词典中'); return; }
-    myDict.unshift(entryFromWordData(d));
-    LS.set('fy_mydict_v1', myDict);
-    toast('已录入我的词典');
+    btn.disabled = true;
+    toast('正在翻译释义…');
+    try{
+      myDict.unshift(await entryFromWordData(d));
+      LS.set('fy_mydict_v1', myDict);
+      renderMyDict();
+      startReview();
+      toast('已录入我的词典');
+    }catch(e){
+      toast('录入失败：' + e.message);
+    }finally{
+      btn.disabled = false;
+    }
   });
   placePop(lastRect);
 }
@@ -1143,16 +1184,18 @@ async function autoFillMd(){
     const d = await fetchWordData(word);
     if(!$('mdPhonetic').value)
       $('mdPhonetic').value = d.phonetic || (d.phonetics && d.phonetics.map(p => p.text).find(Boolean)) || '';
-    const defs = [], exs = [];
+    const items = [], exs = [];
     for(const m of d.meanings){
       for(const df of m.definitions){
-        defs.push(m.partOfSpeech + '：' + df.definition);
+        items.push({ pos:m.partOfSpeech, def:df.definition });
         if(df.example) exs.push(df.example);
       }
     }
-    $('mdDefs').value = defs.slice(0,8).join('\n');
+    toast('正在翻译释义…');
+    const defs = await localizeDefs(items.slice(0,8), settings.target);
+    $('mdDefs').value = defs.join('\n');
     $('mdExamples').value = [...new Set(exs)].slice(0,6).join('\n');
-    toast('释义已补全，可继续编辑');
+    toast('释义已补全（' + (String(settings.target).indexOf('zh') === 0 ? '中文' : LANG_NAME[settings.target] || settings.target) + '），可继续编辑');
   }catch(e){ toast('未找到该词，可手动填写'); }
 }
 function saveMyDictEntry(){
@@ -1272,18 +1315,19 @@ function importMyDict(ev){
   fr.readAsText(f, 'utf-8');
 }
 /* 划词弹窗一键录入 */
-function entryFromWordData(d){
-  const defs = [], exs = [];
+async function entryFromWordData(d){
+  const items = [], exs = [];
   for(const m of d.meanings){
     for(const df of m.definitions){
-      defs.push(m.partOfSpeech + '：' + df.definition);
+      items.push({ pos:m.partOfSpeech, def:df.definition });
       if(df.example) exs.push(df.example);
     }
   }
+  const defs = await localizeDefs(items.slice(0,8), settings.target);
   return {
     id: uid(), word: d.word,
     phonetic: d.phonetic || (d.phonetics && d.phonetics.map(p => p.text).find(Boolean)) || '',
-    defs: defs.slice(0,8), examples: [...new Set(exs)].slice(0,6),
+    defs: defs, examples: [...new Set(exs)].slice(0,6),
     note: '', learned: false, misses: 0, ts: Date.now(), updated: Date.now()
   };
 }
@@ -1323,7 +1367,7 @@ function renderReview(){
   $('rcWord').textContent = e.word;
   $('rcPhonetic').textContent = e.phonetic || '';
   $('rcDefs').hidden = true; $('rcExamples').hidden = true;
-  $('rcDefs').innerHTML = e.defs.length ? '<ol>' + e.defs.map(escapeHTML).join('</li><li>') + '</ol>' : '';
+  $('rcDefs').innerHTML = e.defs.length ? '<ol>' + e.defs.map(d => '<li>' + escapeHTML(d) + '</li>').join('') + '</ol>' : '';
   $('rcExamples').innerHTML = e.examples.map(x => '<div>例：' + escapeHTML(x) + '</div>').join('');
   $('rcReveal').textContent = '显示释义';
 }
