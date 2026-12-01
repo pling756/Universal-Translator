@@ -1,6 +1,8 @@
 # 全能翻译
 
-一个单文件的 Web 翻译应用：全部样式与脚本内联在 `全能翻译.html` 中，浏览器直接打开即可使用，无需安装、无需构建、无需本地服务器。
+**在线试用**：<https://pling756.github.io/Universal-Translator/>
+
+一个免构建的 Web 翻译应用：`index.html` + `styles.css` + `app.js` 三个文件；浏览器直接打开即可使用，也可托管为静态站点。无需安装、无需构建、无需本地服务器。
 
 ## 功能介绍
 
@@ -49,10 +51,11 @@ English、中文（简体）、中文（繁体）、日本語、한국어、Fran
 
 ## 运行方式
 
-1. 使用现代浏览器（Edge / Chrome / Firefox / Safari）打开 `全能翻译.html`。
+1. 使用现代浏览器（Edge / Chrome / Firefox / Safari）打开 `index.html`（需与本目录下的 `styles.css`、`app.js` 一同保留）。
 2. 首次使用需联网：翻译、OCR 与词典接口在运行时调用；CDN 解析库按需加载。
 3. 语音朗读依赖浏览器内置 TTS；语音输入依赖 Web Speech API，部分浏览器需要授权麦克风并保持联网。
 4. 所有数据仅保存在当前浏览器的 localStorage 中，不做云端同步；清理浏览器数据会丢失记录，建议定期用 JSON 导出备份。
+5. 部署：把 `index.html`、`styles.css`、`app.js` 放在同一目录并托管到任意静态服务（GitHub Pages / Netlify / Vercel）即可，无需构建步骤。
 
 ## CDN 依赖
 
@@ -103,5 +106,7 @@ English、中文（简体）、中文（繁体）、日本語、한국어、Fran
 
 | 文件 | 说明 |
 |---|---|
-| `全能翻译.html` | 应用本体，内联全部 CSS 与原生 JavaScript，无前端框架依赖 |
+| `index.html` | 页面结构，无内联样式与脚本 |
+| `styles.css` | 全部样式：主题变量、组件样式、响应式断点 |
+| `app.js` | 全部逻辑：原生 JavaScript，无框架、无构建 |
 | `README.md` | 本说明文档 |
