@@ -1007,23 +1007,23 @@ async function fetchWordData(word){
   const d = await r.json();
   return d[0];
 }
-/* 词性中文名 + 释义本地化（dictionaryapi.dev 只返回英文释义） */
-const POS_ZH = { verb:'动词', noun:'名词', adjective:'形容词', adverb:'副词', pronoun:'代词',
-  preposition:'介词', conjunction:'连词', interjection:'感叹词', determiner:'限定词',
-  numeral:'数词', article:'冠词', auxiliary:'助动词' };
+/* 词性缩写（词典惯例）+ 释义本地化（dictionaryapi.dev 只返回英文释义） */
+const POS_ABBR = { verb:'v.', noun:'n.', adjective:'adj.', adverb:'adv.', pronoun:'pron.',
+  preposition:'prep.', conjunction:'conj.', interjection:'int.', exclamation:'int.',
+  determiner:'det.', numeral:'num.', article:'art.', auxiliary:'aux.' };
 async function localizeDefs(items, tl){
   const wantZh = !!(tl && String(tl).indexOf('zh') === 0);
   const out = [];
   for(let i = 0; i < items.length; i += 3){
     const batch = items.slice(i, i + 3);
     const done = await Promise.all(batch.map(async it => {
-      const label = (wantZh && POS_ZH[it.pos]) || it.pos;
+      const label = wantZh ? (POS_ABBR[it.pos] || it.pos) : it.pos;
       if(!wantZh) return label + '：' + it.def;
       try{
         const r = await translate(it.def, 'en', tl);
-        return label + '：' + r.text.trim();
+        return label + ' ' + r.text.trim();
       }catch(e){
-        return label + '：' + it.def;
+        return label + ' ' + it.def;
       }
     }));
     out.push.apply(out, done);
