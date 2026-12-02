@@ -258,16 +258,7 @@ function cachePut(sl, tl, text, res){
   }
   LS.set(CACHE_KEY, cache);
 }
-/* 直连指定引擎（双引擎对比用，不经过降级链） */
-async function engineTranslate(key, text, sl, tl){
-  if(key === 'google') return googleTranslate(text, sl, tl);
-  if(key === 'mymemory'){
-    const detected = sl === 'auto' ? detectLanguage(text) : sl;
-    return myMemoryTranslate(text, detected, tl);
-  }
-  if(key === 'ai') return aiTranslate(text, sl, tl);
-  throw new Error('未知引擎');
-}
+
 async function translate(text, sl, tl){
   if(!text || !text.trim()) throw new Error('内容为空');
   if(!navigator.onLine) throw new Error('当前无网络连接');
@@ -402,8 +393,7 @@ function injectStatic(){
   $('textPolish').innerHTML = ICONS.wand;
   $('colASpeak').innerHTML = ICONS.speaker;
   $('colACopy').innerHTML = ICONS.copy;
-  $('colBSpeak').innerHTML = ICONS.speaker;
-  $('colBCopy').innerHTML = ICONS.copy;
+
   $('camTitle').innerHTML = ICONS.camera + '拍照翻译';
   $('camIcon').innerHTML = '<svg viewBox="0 0 24 24" width="42" height="42" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12"/></svg>';
   $('ocrTitle').innerHTML = ICONS.doc + '识别与翻译';
@@ -443,8 +433,6 @@ function applyTheme(){
 
 /* ================= 文本翻译视图 ================= */
 let lastResult = null;
-let lastResultB = null;
-let compareOn = false;
 let inputDebounce;
 /* 清理从 PDF / 网页复制带来的硬换行、断行空格与重复空白 */
 function cleanPasted(text){
@@ -473,15 +461,7 @@ function initTextView(){
     $('autoSwitch').classList.toggle('on', settings.autoTranslate);
     saveSettings();
   });
-  $('compareSwitch').addEventListener('click', () => {
-    compareOn = !compareOn;
-    $('compareSwitch').classList.toggle('on', compareOn);
-    $('colBWrap').hidden = !compareOn;
-    if(!compareOn){
-      $('textOutputB').innerHTML = '<span class="result-placeholder">对照译文将显示在这里</span>';
-      lastResultB = null;
-    }
-  });
+
   $('textInput').addEventListener('paste', e => {
     const text = (e.clipboardData || window.clipboardData).getData('text');
     if(!text) return;
@@ -499,8 +479,7 @@ function initTextView(){
   });
   $('colACopy').addEventListener('click', () => lastResult && copyText(lastResult.dst));
   $('colASpeak').addEventListener('click', () => lastResult && speak(lastResult.dst, lastResult.tl));
-  $('colBCopy').addEventListener('click', () => lastResultB && copyText(lastResultB.dst));
-  $('colBSpeak').addEventListener('click', () => lastResultB && speak(lastResultB.dst, lastResultB.tl));
+
   $('swapLang').addEventListener('click', () => {
     const s = $('textSourceLang').value, t = $('textTargetLang').value;
     $('textSourceLang').value = t;
@@ -509,8 +488,7 @@ function initTextView(){
   });
   $('textClear').addEventListener('click', () => {
     $('textInput').value = ''; $('textOutput').innerHTML = '<span class="result-placeholder">译文将显示在这里</span>';
-    $('textOutputB').innerHTML = '<span class="result-placeholder">对照译文将显示在这里</span>';
-    $('charCount').textContent = '0 字'; lastResult = null; lastResultB = null; $('dictCard').style.display = 'none';
+    $('charCount').textContent = '0 字'; lastResult = null; $('dictCard').style.display = 'none';
   });
   $('textCopy').addEventListener('click', () => lastResult && copyText(lastResult.dst));
   $('textSpeakSrc').addEventListener('click', () => {
@@ -526,10 +504,9 @@ async function doTextTranslate(){
   if(!src){ toast('请先输入要翻译的内容'); return; }
   const sl = $('textSourceLang').value, tl = $('textTargetLang').value;
   $('translateBtn').disabled = true;
-  if(!compareOn) $('textOutput').textContent = '翻译中…';
+  $('textOutput').textContent = '翻译中…';
   try{
-    if(compareOn){ await doCompare(src, sl, tl); }
-    else if(src.length > 600){
+    if(src.length > 600){
       $('textOutput').textContent = '翻译中…';
       const chunks = splitChunks(src);
       let done = 0;
@@ -543,7 +520,7 @@ async function doTextTranslate(){
       const first = results[0] || { detected: sl, engine: 'Google' };
       lastResult = { src, sl, tl, dst: text, detected: first.detected, engine: first.engine };
       $('textOutput').textContent = text;
-      $('colALabel').textContent = '译文';
+      $('colALabel').textContent = first.engine;
       $('textEngine').textContent = '引擎：' + first.engine + ' · ' + chunks.length + ' 段并行';
       addHistory(lastResult);
       lookupDictionary(src, first.detected);
@@ -564,40 +541,7 @@ async function doTextTranslate(){
   }
   finally{ $('translateBtn').disabled = false; }
 }
-function renderCol(boxId, labelId, res, err){
-  if(err || !res){
-    $(boxId).innerHTML = '<span class="result-placeholder">该引擎不可用：' + escapeHTML((err && err.message) || '无结果') + '</span>';
-    $(labelId).textContent = '对照引擎';
-    return;
-  }
-  $(boxId).textContent = res.text;
-  $(labelId).textContent = res.engine;
-}
-async function doCompare(src, sl, tl){
-  const [rG, rM] = await Promise.allSettled([
-    engineTranslate('google', src, sl, tl),
-    engineTranslate('mymemory', src, sl, tl)
-  ]);
-  let a = null, b = null;
-  if(rG.status === 'fulfilled'){
-    a = rG.value;
-    if(rM.status === 'fulfilled') b = rM.value;
-  }else if(rM.status === 'fulfilled'){
-    a = rM.value;
-  }
-  if(a){
-    lastResult = { src, sl, tl, dst:a.text, detected:a.detected, engine:a.engine };
-    cachePut(sl, tl, src, a);
-  }else{ lastResult = null; }
-  if(b){
-    lastResultB = { src, sl, tl, dst:b.text, detected:b.detected, engine:b.engine };
-  }else{ lastResultB = null; }
-  renderCol('textOutput', 'colALabel', a, rG.status === 'rejected' && rM.status === 'rejected' ? (rG.reason || rM.reason) : null);
-  renderCol('textOutputB', 'colBLabel', b, rM.status === 'rejected' ? rM.reason : null);
-  if(lastResult){ addHistory(lastResult); lookupDictionary(src, lastResult.detected); }
-  $('textEngine').textContent = '对比：' + (lastResult ? lastResult.engine : '谷歌/MyMemory 均不可用') +
-    ' / ' + (lastResultB ? lastResultB.engine : '另一引擎不可用');
-}
+
 function startTextMic(){
   const lang = $('textSourceLang').value === 'auto' ? (navigator.language || 'zh-CN') : $('textSourceLang').value;
   const rec = makeRecognizer(lang, {
