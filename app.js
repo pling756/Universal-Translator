@@ -174,7 +174,7 @@ async function googleTranslate(text, sl, tl){
   const url = 'https://translate.googleapis.com/translate_a/single?client=gtx&dt=t'
     + '&sl=' + encodeURIComponent(sl) + '&tl=' + encodeURIComponent(tl)
     + '&q=' + encodeURIComponent(text);
-  const r = await fetchWithTimeout(url);
+  const r = await fetchWithTimeout(url, {}, 10000);
   if(!r.ok) throw new Error('Google HTTP ' + r.status);
   const d = await r.json();
   return { text: d[0].map(x => x[0]).join(''), detected: d[2] || sl, engine:'Google' };
@@ -182,7 +182,7 @@ async function googleTranslate(text, sl, tl){
 async function myMemoryTranslate(text, sl, tl){
   const url = 'https://api.mymemory.translated.net/get?langpair='
     + encodeURIComponent(sl) + '|' + encodeURIComponent(tl) + '&q=' + encodeURIComponent(text);
-  const r = await fetchWithTimeout(url);
+  const r = await fetchWithTimeout(url, {}, 10000);
   if(!r.ok) throw new Error('MyMemory HTTP ' + r.status);
   const d = await r.json();
   if(!d.responseData || !d.responseData.translatedText) throw new Error('MyMemory 无结果');
@@ -272,16 +272,30 @@ function splitChunks(text, max=1500){
   if(cur.trim()) chunks.push(cur);
   return chunks;
 }
+/* 有限并发：3 路并行，顺序保序 */
+async function mapLimit(items, limit, fn){
+  const out = new Array(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while(true){
+      const i = next++;
+      if(i >= items.length) return;
+      out[i] = await fn(items[i], i);
+    }
+  });
+  await Promise.all(workers);
+  return out;
+}
 async function translateLong(text, sl, tl, onProgress){
   const chunks = splitChunks(text);
-  const out = [];
-  for(let i=0;i<chunks.length;i++){
-    const r = await translate(chunks[i].trim(), sl, tl);
-    out.push({ src: chunks[i].trim(), dst: r.text });
-    if(onProgress) onProgress((i+1)/chunks.length);
-    if(i < chunks.length-1) await new Promise(res => setTimeout(res, 140));
-  }
-  return out;
+  let done = 0;
+  return mapLimit(chunks, 3, async c => {
+    const t = c.trim();
+    const r = await translate(t, sl, tl);
+    done++;
+    if(onProgress) onProgress(done / chunks.length);
+    return { src: t, dst: r.text };
+  });
 }
 
 /* ================= 语音朗读与识别 ================= */
@@ -459,8 +473,28 @@ async function doTextTranslate(){
   if(!src){ toast('请先输入要翻译的内容'); return; }
   const sl = $('textSourceLang').value, tl = $('textTargetLang').value;
   $('translateBtn').disabled = true;
+  if(!compareOn) $('textOutput').textContent = '翻译中…';
   try{
     if(compareOn){ await doCompare(src, sl, tl); }
+    else if(src.length > 600){
+      $('textOutput').textContent = '翻译中…';
+      const chunks = splitChunks(src);
+      let done = 0;
+      const results = await mapLimit(chunks, 3, async c => {
+        const r = await translate(c.trim(), sl, tl);
+        done++;
+        $('textEngine').textContent = '翻译中 ' + done + '/' + chunks.length;
+        return r;
+      });
+      const text = results.map(r => r.text).join('\n').trim();
+      const first = results[0] || { detected: sl, engine: 'Google' };
+      lastResult = { src, sl, tl, dst: text, detected: first.detected, engine: first.engine };
+      $('textOutput').textContent = text;
+      $('colALabel').textContent = '译文';
+      $('textEngine').textContent = '引擎：' + first.engine + ' · ' + chunks.length + ' 段并行';
+      addHistory(lastResult);
+      lookupDictionary(src, first.detected);
+    }
     else{
       const r = await translate(src, sl, tl);
       lastResult = { src, sl, tl, dst:r.text, detected:r.detected, engine:r.engine };
@@ -470,7 +504,11 @@ async function doTextTranslate(){
       addHistory(lastResult);
       lookupDictionary(src, r.detected);
     }
-  }catch(e){ toast('翻译失败：' + e.message); }
+  }catch(e){
+    toast('翻译失败：' + e.message);
+    if(lastResult){ $('textOutput').textContent = lastResult.dst; }
+    else { $('textOutput').innerHTML = '<span class="result-placeholder">译文将显示在这里</span>'; }
+  }
   finally{ $('translateBtn').disabled = false; }
 }
 function renderCol(boxId, labelId, res, err){
