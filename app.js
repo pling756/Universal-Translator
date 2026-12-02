@@ -185,8 +185,11 @@ async function myMemoryTranslate(text, sl, tl){
   const r = await fetchWithTimeout(url, {}, 10000);
   if(!r.ok) throw new Error('MyMemory HTTP ' + r.status);
   const d = await r.json();
-  if(!d.responseData || !d.responseData.translatedText) throw new Error('MyMemory 无结果');
-  return { text: d.responseData.translatedText, detected: sl, engine:'MyMemory' };
+  if(d.responseStatus && String(d.responseStatus) !== '200') throw new Error('MyMemory：' + (d.responseDetails || d.responseStatus));
+  const mmText = d.responseData && d.responseData.translatedText;
+  if(!mmText) throw new Error('MyMemory 无结果');
+  if(/INVALID SOURCE LANGUAGE/i.test(String(mmText))) throw new Error('MyMemory 不支持该语言对');
+  return { text: mmText, detected: sl, engine:'MyMemory' };
 }
 async function aiTranslate(text, sl, tl){
   if(!settings.aiBase || !settings.aiKey || !settings.aiModel) throw new Error('未配置 AI 接口');
@@ -202,10 +205,50 @@ async function aiTranslate(text, sl, tl){
   const d = await r.json();
   return { text: d.choices[0].message.content.trim(), detected: sl, engine:settings.aiModel };
 }
+/* 是否配置了可用的 AI 接口 */
+function aiReady(){ return !!(settings.aiBase && settings.aiKey && settings.aiModel); }
+/* 一次请求翻译多条释义：保持编号，逐行返回 */
+async function aiTranslateList(items, tl){
+  if(!aiReady()) throw new Error('未配置 AI 接口');
+  const sys = 'You are a professional dictionary editor. Translate each numbered English definition into ' +
+    (LANG_NAME[tl] || tl) + '. Keep the same numbering, output exactly ' + items.length +
+    ' lines, one definition per line, no extra commentary.';
+  const user = items.map((t, i) => (i + 1) + '. ' + t).join('\n');
+  const r = await fetchWithTimeout(settings.aiBase.replace(/\/+$/,'') + '/chat/completions', {
+    method:'POST',
+    headers:{ 'Content-Type':'application/json', 'Authorization':'Bearer ' + settings.aiKey },
+    body: JSON.stringify({ model: settings.aiModel, temperature: 0.2,
+      messages: [{ role:'system', content: sys }, { role:'user', content: user }] })
+  }, 30000);
+  if(!r.ok) throw new Error('AI HTTP ' + r.status);
+  const d = await r.json();
+  const content = d.choices[0].message.content.trim();
+  const lines = content.split(/\n+/)
+    .map(s => s.replace(/^\s*[-*]?\s*\d+[.、)）]\s*/, '').trim())
+    .filter(Boolean);
+  if(lines.length !== items.length) throw new Error('AI 返回条数不符');
+  return lines;
+}
 /* 译文本地缓存：同一文本重复查询直接秒回 */
 const CACHE_KEY = 'fy_cache_v1';
 let cache = LS.get(CACHE_KEY, {});
+/* Google 失败后冷却 60 秒，避免每次翻译都等它超时 */
+let googleFailAt = 0;
 function cacheKey(sl, tl, text){ return sl + '||' + tl + '||' + text; }
+/* 结果明显异常：目标中文却返回纯拉丁字母、或接口错误文案 */
+function suspicious(src, dst, tl){
+  const d = String(dst == null ? '' : dst).trim();
+  if(!d) return true;
+  if(/INVALID SOURCE LANGUAGE|IS NOT VALID/i.test(d)) return true;
+  if(String(tl).indexOf('zh') === 0){
+    const s = String(src).trim();
+    const srcCJK = /[\u4e00-\u9fff]/.test(s);
+    const dstCJK = /[\u4e00-\u9fff]/.test(d);
+    const singleToken = /^[A-Za-z][A-Za-z'-]*$/.test(s) && /^[A-Za-z][A-Za-z'-]*$/.test(d);
+    if(!srcCJK && !dstCJK && singleToken && d.toLowerCase() !== s.toLowerCase()) return true;
+  }
+  return false;
+}
 function cachePut(sl, tl, text, res){
   cache[cacheKey(sl, tl, text)] = { dst:res.text, engine:res.engine, detected:res.detected, ts:Date.now() };
   const keys = Object.keys(cache);
@@ -231,7 +274,8 @@ async function translate(text, sl, tl){
   const ck = cacheKey(sl, tl, text);
   if(cache[ck]){
     const c = cache[ck];
-    return { text:c.dst, engine:c.engine, detected:c.detected, cached:true };
+    if(suspicious(text, c.dst, tl)){ delete cache[ck]; }
+    else return { text:c.dst, engine:c.engine, detected:c.detected, cached:true };
   }
   let detected = sl === 'auto' ? detectLanguage(text) : sl;
   const engines = {
@@ -240,14 +284,23 @@ async function translate(text, sl, tl){
   }[settings.engine] || [googleTranslate, myMemoryTranslate];
   let lastErr;
   for(const eng of engines){
+    if(eng === googleTranslate && Date.now() - googleFailAt < 60000){
+      lastErr = new Error('Google 暂不可用（冷却中）');
+      continue;
+    }
     try{
       const useSl = eng === googleTranslate ? sl : detected;
       const res = await eng(text, useSl, tl);
+      if(suspicious(text, res.text, tl)) throw new Error('结果异常（' + res.engine + '）');
+      if(eng === googleTranslate) googleFailAt = 0;
       if(sl === 'auto' && res.detected && res.detected !== 'auto') detected = res.detected;
       const out = { ...res, detected };
       cachePut(sl, tl, text, out);
       return out;
-    }catch(e){ lastErr = e; }
+    }catch(e){
+      if(eng === googleTranslate) googleFailAt = Date.now();
+      lastErr = e;
+    }
   }
   throw lastErr || new Error('所有引擎均失败');
 }
@@ -500,7 +553,7 @@ async function doTextTranslate(){
       lastResult = { src, sl, tl, dst:r.text, detected:r.detected, engine:r.engine };
       $('textOutput').textContent = r.text;
       $('colALabel').textContent = r.engine;
-      $('textEngine').textContent = '引擎：' + r.engine + (r.cached ? ' · 缓存' : '') + (sl === 'auto' ? ' · 检测到 ' + (LANG_NAME[r.detected] || r.detected) : '');
+      $('textEngine').textContent = '引擎：' + r.engine + (r.engine === 'MyMemory' ? '（备用，质量较低）' : '') + (r.cached ? ' · 缓存' : '') + (sl === 'auto' ? ' · 检测到 ' + (LANG_NAME[r.detected] || r.detected) : '');
       addHistory(lastResult);
       lookupDictionary(src, r.detected);
     }
@@ -567,24 +620,54 @@ function starCurrent(){
   toast('已加入收藏夹');
 }
 /* 英文单词词典（学习场景） */
+let dictSeq = 0;
 async function lookupDictionary(src, detected){
   const word = src.trim();
   if(!/^[a-zA-Z][a-zA-Z'-]{0,30}$/.test(word) || (detected && detected !== 'en')){
     $('dictCard').style.display = 'none'; return;
   }
+  const seq = ++dictSeq;
   try{
     const r = await fetchWithTimeout('https://api.dictionaryapi.dev/api/v2/entries/en/' + encodeURIComponent(word.toLowerCase()));
     if(!r.ok){ $('dictCard').style.display = 'none'; return; }
     const d = await r.json();
     const e = d[0];
-    $('dictTitle').innerHTML = ICONS.bookmark + '词典释义';
+    const wantZh = String(settings.target).indexOf('zh') === 0;
+    let n = 0;
+    $('dictTitle').innerHTML = ICONS.bookmark + '词典释义' +
+      (wantZh ? ' <span class="dict-hint" id="dictHint">' + (aiReady() ? 'AI 译文中…' : '译文中…') + '</span>' : '');
     $('dictBody').innerHTML = '<div class="dict-word">' + escapeHTML(e.word) +
       (e.phonetic ? ' <span style="font-size:13px;color:var(--muted);font-weight:400">' + escapeHTML(e.phonetic) + '</span>' : '') + '</div>' +
       e.meanings.slice(0,3).map(m =>
         '<div style="margin-top:8px"><span class="dict-pos">' + escapeHTML(m.partOfSpeech) + '</span><ol class="dict-def">' +
-        m.definitions.slice(0,2).map(df => '<li>' + escapeHTML(df.definition) + (df.example ? ' <span style="color:var(--muted)">例：' + escapeHTML(df.example) + '</span>' : '') + '</li>').join('') +
+        m.definitions.slice(0,2).map(df => {
+          const i = n++;
+          return '<li><span data-def="' + i + '">' + escapeHTML(df.definition) + '</span>' +
+            (df.example ? ' <span style="color:var(--muted)">例：' + escapeHTML(df.example) + '</span>' : '') + '</li>';
+        }).join('') +
         '</ol></div>').join('');
     $('dictCard').style.display = '';
+    if(!wantZh) return;
+    const nodes = Array.from($('dictBody').querySelectorAll('[data-def]'));
+    const hint = $('dictHint');
+    if(aiReady()){
+      try{
+        const zh = await aiTranslateList(nodes.map(n => n.textContent), settings.target);
+        if(seq === dictSeq) nodes.forEach((n, i) => { if(n.isConnected) n.textContent = zh[i]; });
+        if(seq === dictSeq && hint && hint.isConnected) hint.remove();
+        return;
+      }catch(err){ /* 回退到逐条翻译 */ }
+    }
+    let left = nodes.length;
+    mapLimit(nodes, 2, async node => {
+      const en = node.textContent;
+      try{
+        const rr = await translate(en, 'en', settings.target);
+        if(seq === dictSeq && node.isConnected) node.textContent = rr.text.trim();
+      }catch(err){}
+      left--;
+      if(left <= 0 && seq === dictSeq && hint && hint.isConnected) hint.remove();
+    });
   }catch(e){ $('dictCard').style.display = 'none'; }
 }
 
@@ -1051,17 +1134,23 @@ const POS_ABBR = { verb:'v.', noun:'n.', adjective:'adj.', adverb:'adv.', pronou
   determiner:'det.', numeral:'num.', article:'art.', auxiliary:'aux.' };
 async function localizeDefs(items, tl){
   const wantZh = !!(tl && String(tl).indexOf('zh') === 0);
+  const labelOf = it => (wantZh ? (POS_ABBR[it.pos] || it.pos) : it.pos);
+  if(!wantZh) return items.map(it => it.pos + '：' + it.def);
+  if(aiReady()){
+    try{
+      const zh = await aiTranslateList(items.map(it => it.def), tl);
+      return items.map((it, i) => labelOf(it) + ' ' + zh[i]);
+    }catch(e){ /* 回退到机器翻译 */ }
+  }
   const out = [];
   for(let i = 0; i < items.length; i += 3){
     const batch = items.slice(i, i + 3);
     const done = await Promise.all(batch.map(async it => {
-      const label = wantZh ? (POS_ABBR[it.pos] || it.pos) : it.pos;
-      if(!wantZh) return label + '：' + it.def;
       try{
         const r = await translate(it.def, 'en', tl);
-        return label + ' ' + r.text.trim();
+        return labelOf(it) + ' ' + r.text.trim();
       }catch(e){
-        return label + ' ' + it.def;
+        return labelOf(it) + ' ' + it.def;
       }
     }));
     out.push.apply(out, done);
